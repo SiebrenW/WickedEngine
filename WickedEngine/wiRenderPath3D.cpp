@@ -780,6 +780,7 @@ namespace wi
 		}
 		camera->texture_reprojected_depth_index = device->GetDescriptorIndex(&reprojectedDepth, SubresourceType::SRV);
 		camera->texture_rc_sh_index = device->GetDescriptorIndex(&radianceCascadeResources.sh, SubresourceType::SRV);
+		camera->texture_rc_depth_index = device->GetDescriptorIndex(&radianceCascadeResources.depth_atlas, SubresourceType::SRV);
 
 		camera_reflection.canvas.init(*this);
 		camera_reflection.width = (float)depthBuffer_Reflection_render.desc.width;
@@ -808,6 +809,7 @@ namespace wi
 		camera_reflection.texture_vxgi_diffuse_index = -1;
 		camera_reflection.texture_vxgi_specular_index = -1;
 		camera_reflection.texture_rc_sh_index = -1;
+		camera_reflection.texture_rc_depth_index = -1;
 		camera_reflection.texture_reprojected_depth_index = -1;
 
 		video_cmd = {};

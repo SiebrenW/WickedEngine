@@ -551,7 +551,9 @@ namespace wi::renderer
 	struct RadianceCascadeResources
 	{
 		wi::graphics::GPUBuffer radiance[2]; // per-texel radiance of all cascades, ping-ponged by frame parity
+		wi::graphics::GPUBuffer depth[2];    // cascade 0 hit distance moments per texel, ping-ponged with radiance
 		wi::graphics::Texture sh;            // cascade 0 probes projected to SH, sampled by the shading
+		wi::graphics::Texture depth_atlas;   // cascade 0 visibility (octahedral moments with border), sampled by the shading
 		mutable uint32_t frame = 0;
 
 		bool IsValid() const { return sh.IsValid(); }

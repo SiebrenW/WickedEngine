@@ -1559,6 +1559,7 @@ namespace wi::scene
 		int texture_vxgi_diffuse_index = -1;
 		int texture_vxgi_specular_index = -1;
 		int texture_rc_sh_index = -1;
+		int texture_rc_depth_index = -1;
 		int texture_reprojected_depth_index = -1;
 		uint shadercamera_options = SHADERCAMERA_OPTION_NONE;
 

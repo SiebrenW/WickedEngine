@@ -11,8 +11,11 @@
 // continues into the sky. The result is blended 50/50 with this texel's previous-frame value.
 
 RWStructuredBuffer<float4> radiance_out : register(u0);   // this frame, rgb + cell tag
+RWStructuredBuffer<float2> depth_out : register(u1);      // this frame, cascade 0 hit distance moments
 StructuredBuffer<float4> radiance_prev : register(t0);    // last frame, all cascades
 Texture2D<half4> sh_prev : register(t1);                  // last frame's cascade 0 SH (RTAPI hit lighting)
+StructuredBuffer<float2> depth_prev : register(t2);       // last frame, cascade 0 hit distance moments
+Texture2D<float4> depth_atlas_prev : register(t3);        // last frame's visibility atlas (RTAPI hit lighting)
 
 static const float RC_CONE_HALF_ANGLE = 0.25; // ~ the solid angle of one octahedral texel
 
@@ -53,10 +56,12 @@ float3 rc_sample_upper(uint c, float3 P, uint dir)
 #ifndef RTAPI
 
 // Cone-traced segment through the VXGI voxel radiance (no ray tracing). Returns rgb radiance and alpha occlusion.
-float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
+// hit_dist: where the cone becomes half opaque, or the segment end.
+float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng, out float hit_dist)
 {
 	half3 color = 0;
 	half alpha = 0;
+	hit_dist = range.y;
 
 	Texture3D<half4> voxels = bindless_textures3D_half4[descriptor_index(GetFrame().vxgi.texture_radiance)];
 	const float voxelSize = GetFrame().vxgi.clipmaps[0].voxelSize * 2; // full extent
@@ -91,6 +96,10 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
 		const half a = 1 - alpha;
 		color += a * sam.rgb;
 		alpha += a * sam.a;
+		if (alpha >= 0.5 && hit_dist >= range.y)
+		{
+			hit_dist = dist;
+		}
 
 		dist += diameter;
 	}
@@ -102,8 +111,11 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
 
 // Ray-traced segment: inline ray query against the scene. A hit is shaded with one sampled light (with a shadow ray)
 // plus the previous frame's cascade irradiance at the hit, and returned as opaque radiance.
-float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
+// hit_dist: the hit distance (shortened for backfaces, so probes inside geometry turn invisible), or the segment end.
+float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng, out float hit_dist)
 {
+	hit_dist = range.y;
+
 	RayDesc ray;
 	ray.Origin = P;
 	ray.Direction = D;
@@ -121,6 +133,12 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
 	while (q.Proceed());
 	if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
 		return 0;
+
+	hit_dist = q.CommittedRayT();
+	if (!q.CommittedTriangleFrontFace())
+	{
+		hit_dist *= 0.2;
+	}
 
 	PrimitiveID prim;
 	prim.init();
@@ -202,7 +220,7 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng)
 
 	// Infinite bounces: last frame's cascade 0 irradiance at the hit (already divided by PI):
 	bool valid;
-	const float3 indirect = rc_sample_irradiance(sh_prev, surface.P, surface.facenormal, valid);
+	const float3 indirect = rc_sample_irradiance(sh_prev, depth_atlas_prev, surface.P, surface.facenormal, valid);
 
 	const float3 radiance = (direct + 0.95 * indirect) * surface.albedo + surface.emissiveColor;
 	return float4(radiance, 1);
@@ -231,7 +249,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	rng.init(DTid.xx, GetFrame().frame_count);
 
 	float3 L = 0;
-	const float4 traced = TraceSegment(P, D, rc_range(c), rng);
+	float hit_dist;
+	const float4 traced = TraceSegment(P, D, rc_range(c), rng, hit_dist);
 	L += traced.rgb;
 	if (traced.a < 1)
 	{
@@ -250,10 +269,23 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	L = min(max(L, 0), RC_RADIANCE_MAX);
 
 	const float4 prev = radiance_prev[index];
-	if (abs(prev.w - tag) < 0.5)
+	const bool history = abs(prev.w - tag) < 0.5;
+	if (history)
 	{
 		L = lerp(prev.rgb, L, RC_TEMPORAL_BLEND);
 	}
 
 	radiance_out[index] = float4(L, tag);
+
+	if (c == 0)
+	{
+		// Visibility: hit distance moments in units of the probe spacing (the index is within cascade 0 here):
+		const float d = min(hit_dist, rc_range(0).y) / rc_spacing(0);
+		float2 moments = float2(d, d * d);
+		if (history)
+		{
+			moments = lerp(depth_prev[index], moments, RC_TEMPORAL_BLEND);
+		}
+		depth_out[index] = moments;
+	}
 }

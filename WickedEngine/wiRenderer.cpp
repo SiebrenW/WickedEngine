@@ -11522,6 +11522,7 @@ void BindCameraCB(
 	shadercam.texture_vxgi_diffuse_index = camera.texture_vxgi_diffuse_index;
 	shadercam.texture_vxgi_specular_index = camera.texture_vxgi_specular_index;
 	shadercam.texture_rc_sh_index = camera.texture_rc_sh_index;
+	shadercam.texture_rc_depth_index = camera.texture_rc_depth_index;
 	shadercam.rc_spacing = GetRadianceCascadeSpacing();
 	shadercam.texture_reprojected_depth_index = camera.texture_reprojected_depth_index;
 
@@ -12804,6 +12805,13 @@ void CreateRadianceCascadeResources(RadianceCascadeResources& res)
 	device->CreateBufferZeroed(&buf, &res.radiance[1]);
 	device->SetName(&res.radiance[1], "radiancecascade.radiance[1]");
 
+	buf.stride = sizeof(XMFLOAT2);
+	buf.size = buf.stride * RC_TEXELS_PER_CASCADE;
+	device->CreateBufferZeroed(&buf, &res.depth[0]);
+	device->SetName(&res.depth[0], "radiancecascade.depth[0]");
+	device->CreateBufferZeroed(&buf, &res.depth[1]);
+	device->SetName(&res.depth[1], "radiancecascade.depth[1]");
+
 	TextureDesc tex;
 	tex.width = RC_PROBE_DIM * RC_PROBE_DIM;
 	tex.height = RC_PROBE_DIM * 4;
@@ -12816,6 +12824,16 @@ void CreateRadianceCascadeResources(RadianceCascadeResources& res)
 	initdata.row_pitch = tex.width * GetFormatStride(tex.format);
 	device->CreateTexture(&tex, &initdata, &res.sh);
 	device->SetName(&res.sh, "radiancecascade.sh");
+
+	tex.width = RC_DEPTH_ATLAS_WIDTH;
+	tex.height = RC_DEPTH_ATLAS_HEIGHT;
+	tex.format = Format::R16G16_FLOAT;
+	zerodata.resize(ComputeTextureMemorySizeInBytes(tex));
+	std::fill(zerodata.begin(), zerodata.end(), uint8_t(0));
+	initdata.data_ptr = zerodata.data();
+	initdata.row_pitch = tex.width * GetFormatStride(tex.format);
+	device->CreateTexture(&tex, &initdata, &res.depth_atlas);
+	device->SetName(&res.depth_atlas, "radiancecascade.depth_atlas");
 }
 
 void RadianceCascade(
@@ -12838,30 +12856,63 @@ void RadianceCascade(
 	BindCommonResources(cmd);
 
 	// Ping-pong: this frame writes cur and reads last frame's prev (the coarser cascade merge and the temporal blend)
-	const GPUBuffer& cur = res.radiance[res.frame % 2];
-	const GPUBuffer& prev = res.radiance[(res.frame + 1) % 2];
+	const uint32_t cur_index = res.frame % 2;
+	const uint32_t prev_index = (res.frame + 1) % 2;
+	const GPUBuffer& cur = res.radiance[cur_index];
+	const GPUBuffer& prev = res.radiance[prev_index];
+	const GPUBuffer& cur_depth = res.depth[cur_index];
+	const GPUBuffer& prev_depth = res.depth[prev_index];
 	res.frame++;
 
 	{
 		device->EventBegin("Trace", cmd);
-		device->Barrier(GPUBarrier::Buffer(&cur, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS), cmd);
+		{
+			GPUBarrier barriers[] = {
+				GPUBarrier::Buffer(&cur, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS),
+				GPUBarrier::Buffer(&cur_depth, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS),
+			};
+			device->Barrier(barriers, arraysize(barriers), cmd);
+		}
 		device->BindComputeShader(&shaders[mode == RadianceCascadeMode::RT ? CSTYPE_RADIANCECASCADE_TRACE_RT : CSTYPE_RADIANCECASCADE_TRACE], cmd);
 		device->BindResource(&prev, 0, cmd);
-		device->BindResource(&res.sh, 1, cmd); // last frame's SH, for RT hit lighting
+		device->BindResource(&res.sh, 1, cmd); // last frame's SH and visibility, for RT hit lighting
+		device->BindResource(&prev_depth, 2, cmd);
+		device->BindResource(&res.depth_atlas, 3, cmd);
 		device->BindUAV(&cur, 0, cmd);
+		device->BindUAV(&cur_depth, 1, cmd);
 		device->Dispatch(RC_TEXEL_COUNT / RC_DIR_COUNT, 1, 1, cmd);
-		device->Barrier(GPUBarrier::Buffer(&cur, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE), cmd);
+		{
+			GPUBarrier barriers[] = {
+				GPUBarrier::Buffer(&cur, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE),
+				GPUBarrier::Buffer(&cur_depth, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE),
+			};
+			device->Barrier(barriers, arraysize(barriers), cmd);
+		}
 		device->EventEnd(cmd);
 	}
 
 	{
-		device->EventBegin("SH projection", cmd);
-		device->Barrier(GPUBarrier::Image(&res.sh, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS), cmd);
+		device->EventBegin("SH and visibility", cmd);
+		{
+			GPUBarrier barriers[] = {
+				GPUBarrier::Image(&res.sh, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS),
+				GPUBarrier::Image(&res.depth_atlas, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS),
+			};
+			device->Barrier(barriers, arraysize(barriers), cmd);
+		}
 		device->BindComputeShader(&shaders[CSTYPE_RADIANCECASCADE_SH], cmd);
 		device->BindResource(&cur, 0, cmd);
+		device->BindResource(&cur_depth, 1, cmd);
 		device->BindUAV(&res.sh, 0, cmd);
+		device->BindUAV(&res.depth_atlas, 1, cmd);
 		device->Dispatch(RC_PROBE_COUNT, 1, 1, cmd);
-		device->Barrier(GPUBarrier::Image(&res.sh, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE), cmd);
+		{
+			GPUBarrier barriers[] = {
+				GPUBarrier::Image(&res.sh, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE),
+				GPUBarrier::Image(&res.depth_atlas, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE),
+			};
+			device->Barrier(barriers, arraysize(barriers), cmd);
+		}
 		device->EventEnd(cmd);
 	}
 

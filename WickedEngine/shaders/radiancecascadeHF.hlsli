@@ -71,6 +71,37 @@ inline float3 rc_texel_direction(uint dir)
 	return normalize(v);
 }
 
+// Unit direction -> octahedral coordinates in [-1, 1] (inverse of rc_texel_direction):
+inline float2 rc_oct_encode(float3 v)
+{
+	v /= abs(v.x) + abs(v.y) + abs(v.z);
+	float2 e = v.xy;
+	if (v.z < 0)
+	{
+		e = (1 - abs(v.yx)) * float2(v.x >= 0 ? 1 : -1, v.y >= 0 ? 1 : -1);
+	}
+	return e;
+}
+
+inline uint2 rc_depth_tile_origin(uint3 slot)
+{
+	return uint2(slot.x + slot.y * RC_PROBE_DIM, slot.z) * RC_DEPTH_TILE;
+}
+
+// Chebyshev visibility of a point at distance r (in probe spacings) along direction dir from the probe in slot:
+inline float rc_visibility(Texture2D<float4> depth_atlas, uint3 slot, float3 dir, float r)
+{
+	const float2 pixel = (float2)rc_depth_tile_origin(slot) + 1 + (rc_oct_encode(dir) * 0.5 + 0.5) * RC_DIR_DIM;
+	const float2 uv = pixel / float2(RC_DEPTH_ATLAS_WIDTH, RC_DEPTH_ATLAS_HEIGHT);
+	const float2 moments = depth_atlas.SampleLevel(sampler_linear_clamp, uv, 0).xy;
+	if (r <= moments.x)
+		return 1;
+	const float variance = abs(moments.y - moments.x * moments.x);
+	const float d = r - moments.x;
+	const float chebyshev = variance / (variance + d * d);
+	return max(chebyshev * chebyshev * chebyshev, 0); // sharpen
+}
+
 // Real SH bands 0 and 1 evaluated at direction d:
 inline float4 rc_sh_basis(float3 d)
 {
@@ -91,11 +122,13 @@ inline float3 rc_irradiance(float3 c0, float3 c1, float3 c2, float3 c3, float3 N
 	return max(0, A0 * c0 + A1 * (N.y * c1 + N.z * c2 + N.x * c3));
 }
 
-// Trilinear irradiance at P from the cascade 0 SH texture. valid = false when no probe owns the surrounding cells.
-inline float3 rc_sample_irradiance(Texture2D<half4> sh, float3 P, float3 N, out bool valid)
+// Irradiance at P from the cascade 0 SH texture: trilinear, weighted by each probe's visibility of P (depth moments)
+// and by whether the probe is in front of the surface. valid = false when no probe owns the surrounding cells.
+inline float3 rc_sample_irradiance(Texture2D<half4> sh, Texture2D<float4> depth_atlas, float3 P, float3 N, out bool valid)
 {
 	const int3 base = rc_base(0);
 	const float spacing = rc_spacing(0);
+	const float3 Pb = P + N * RC_VISIBILITY_NORMAL_BIAS * spacing; // biased point for the visibility test
 	const float3 g = P / spacing - 0.5;
 	const int3 k0 = (int3)floor(g);
 	const float3 f = g - (float3)k0;
@@ -103,26 +136,39 @@ inline float3 rc_sample_irradiance(Texture2D<half4> sh, float3 P, float3 N, out 
 	float3 coef[4];
 	coef[0] = coef[1] = coef[2] = coef[3] = 0;
 	float wsum = 0;
+	float coverage = 0; // trilinear weight of owned probes, independent of visibility
 	for (uint i = 0; i < 8; ++i)
 	{
 		const uint3 o = uint3(i, i >> 1, i >> 2) & 1;
 		const int3 cell = k0 + (int3)o;
 		if (any(cell < base) || any(cell >= base + (int)RC_PROBE_DIM))
 			continue;
-		const float3 tw = lerp(1 - f, f, (float3)o);
-		const float w = tw.x * tw.y * tw.z;
 		const uint3 slot = rc_cell_to_slot(cell);
 		if (abs((float)sh.Load(int3(rc_sh_pixel(slot, 0), 0)).w - rc_tag(cell)) > 0.5)
 			continue; // probe was traced for another cell
+
+		const float3 probePos = ((float3)cell + 0.5) * spacing;
+		const float3 toPoint = Pb - probePos;
+		const float r = length(toPoint);
+		const float3 dir = r > 1e-4 ? toPoint / r : N;
+
+		// Smooth backface weight (probes behind the surface contribute little), then visibility:
+		float weight = sqr((dot(-dir, N) + 1) * 0.5) + 0.2;
+		weight *= rc_visibility(depth_atlas, slot, dir, r / spacing);
+		weight = max(weight, 1e-4); // keep the trilinear blend defined where every probe is hidden
+
+		const float3 tw = lerp(1 - f, f, (float3)o);
+		const float w = weight * tw.x * tw.y * tw.z;
 		for (uint r = 0; r < 4; ++r)
 		{
 			const float3 v = sh.Load(int3(rc_sh_pixel(slot, r), 0)).rgb;
 			coef[r] += w * v;
 		}
 		wsum += w;
+		coverage += tw.x * tw.y * tw.z;
 	}
 
-	valid = wsum > 1e-3;
+	valid = coverage > 1e-3 && wsum > 0;
 	if (!valid)
 		return 0;
 	const float rcp_w = rcp(wsum);

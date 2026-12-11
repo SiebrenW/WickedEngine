@@ -133,7 +133,11 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	if (!surface.IsGIApplied() && camera.texture_rc_sh_index >= 0)
 	{
 		bool valid;
-		const half3 irradiance = (half3)rc_sample_irradiance(bindless_textures_half4[descriptor_index(camera.texture_rc_sh_index)], surface.P, surface.N, valid);
+		const half3 irradiance = (half3)rc_sample_irradiance(
+			bindless_textures_half4[descriptor_index(camera.texture_rc_sh_index)],
+			bindless_textures[descriptor_index(camera.texture_rc_depth_index)],
+			surface.P, surface.N, valid
+		);
 		if (valid)
 		{
 			lighting.indirect.diffuse = irradiance;
