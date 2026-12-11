@@ -806,9 +806,6 @@
     <FxCompile Include="$(MSBuildThisFileDirectory)radiancecascade_traceCS_rtapi.hlsl">
       <Filter>CS</Filter>
     </FxCompile>
-    <FxCompile Include="$(MSBuildThisFileDirectory)radiancecascade_shCS.hlsl">
-      <Filter>CS</Filter>
-    </FxCompile>
     <FxCompile Include="$(MSBuildThisFileDirectory)surfel_integrateCS.hlsl">
       <Filter>CS</Filter>
     </FxCompile>

@@ -550,13 +550,14 @@ namespace wi::renderer
 	};
 	struct RadianceCascadeResources
 	{
-		wi::graphics::GPUBuffer radiance[2]; // per-texel radiance of all cascades, ping-ponged by frame parity
-		wi::graphics::GPUBuffer depth[2];    // cascade 0 hit distance moments per texel, ping-ponged with radiance
-		wi::graphics::Texture sh;            // cascade 0 probes projected to SH, sampled by the shading
-		wi::graphics::Texture depth_atlas;   // cascade 0 visibility (octahedral moments with border), sampled by the shading
+		// All ping-ponged by frame parity: a frame writes [frame % 2] and reads last frame's other one.
+		wi::graphics::GPUBuffer radiance[2];  // per-texel interval radiance of all cascades (merging)
+		wi::graphics::Texture sh[2];          // full radiance of every probe projected to SH, sampled by the shading
+		wi::graphics::Texture depth_atlas[2]; // probe visibility (octahedral moments with border), sampled by the shading
 		mutable uint32_t frame = 0;
 
-		bool IsValid() const { return sh.IsValid(); }
+		bool IsValid() const { return sh[0].IsValid(); }
+		uint32_t GetCurrentIndex() const { return frame % 2; } // the textures that this frame's RadianceCascade() writes
 	};
 	void CreateRadianceCascadeResources(RadianceCascadeResources& res);
 	void RadianceCascade(

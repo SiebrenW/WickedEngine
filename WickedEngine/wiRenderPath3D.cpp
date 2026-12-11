@@ -779,8 +779,10 @@ namespace wi
 			camera->texture_vxgi_specular_index = -1;
 		}
 		camera->texture_reprojected_depth_index = device->GetDescriptorIndex(&reprojectedDepth, SubresourceType::SRV);
-		camera->texture_rc_sh_index = device->GetDescriptorIndex(&radianceCascadeResources.sh, SubresourceType::SRV);
-		camera->texture_rc_depth_index = device->GetDescriptorIndex(&radianceCascadeResources.depth_atlas, SubresourceType::SRV);
+		// The textures this frame's RadianceCascade() will write; shading runs after it (waits for the async compute list):
+		const uint32_t rc_index = radianceCascadeResources.GetCurrentIndex();
+		camera->texture_rc_sh_index = device->GetDescriptorIndex(&radianceCascadeResources.sh[rc_index], SubresourceType::SRV);
+		camera->texture_rc_depth_index = device->GetDescriptorIndex(&radianceCascadeResources.depth_atlas[rc_index], SubresourceType::SRV);
 
 		camera_reflection.canvas.init(*this);
 		camera_reflection.width = (float)depthBuffer_Reflection_render.desc.width;

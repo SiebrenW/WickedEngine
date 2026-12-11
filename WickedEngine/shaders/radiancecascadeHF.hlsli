@@ -5,8 +5,6 @@
 #include "ShaderInterop_RadianceCascade.h"
 
 // Shared addressing and SH helpers for radiance cascades (see ShaderInterop_RadianceCascade.h for the layout).
-// Cascade 0 SH texture: width = PROBE_DIM^2 (x + y * DIM), height = PROBE_DIM * 4 (z * 4 + SH coefficient row).
-// Row 0 of each probe also stores the probe's cell tag in alpha.
 
 inline float rc_spacing(uint c)
 {
@@ -83,15 +81,15 @@ inline float2 rc_oct_encode(float3 v)
 	return e;
 }
 
-inline uint2 rc_depth_tile_origin(uint3 slot)
+inline uint2 rc_depth_tile_origin(uint c, uint3 slot)
 {
-	return uint2(slot.x + slot.y * RC_PROBE_DIM, slot.z) * RC_DEPTH_TILE;
+	return uint2(slot.x + slot.y * RC_PROBE_DIM, c * RC_PROBE_DIM + slot.z) * RC_DEPTH_TILE;
 }
 
-// Chebyshev visibility of a point at distance r (in probe spacings) along direction dir from the probe in slot:
-inline float rc_visibility(Texture2D<float4> depth_atlas, uint3 slot, float3 dir, float r)
+// Chebyshev visibility of a point at distance r (in cell spacings) along direction dir from a probe of cascade c:
+inline float rc_visibility(Texture2D<float4> depth_atlas, uint c, uint3 slot, float3 dir, float r)
 {
-	const float2 pixel = (float2)rc_depth_tile_origin(slot) + 1 + (rc_oct_encode(dir) * 0.5 + 0.5) * RC_DIR_DIM;
+	const float2 pixel = (float2)rc_depth_tile_origin(c, slot) + 1 + (rc_oct_encode(dir) * 0.5 + 0.5) * RC_DIR_DIM;
 	const float2 uv = pixel / float2(RC_DEPTH_ATLAS_WIDTH, RC_DEPTH_ATLAS_HEIGHT);
 	const float2 moments = depth_atlas.SampleLevel(sampler_linear_clamp, uv, 0).xy;
 	if (r <= moments.x)
@@ -109,9 +107,9 @@ inline float4 rc_sh_basis(float3 d)
 }
 static const float RC_SH_TEXEL_WEIGHT = 4.0 * PI / RC_DIR_COUNT; // equal solid angle per texel (approximate for octahedral texels)
 
-inline uint2 rc_sh_pixel(uint3 slot, uint row)
+inline uint2 rc_sh_pixel(uint c, uint3 slot, uint row)
 {
-	return uint2(slot.x + slot.y * RC_PROBE_DIM, slot.z * 4 + row);
+	return uint2(slot.x + slot.y * RC_PROBE_DIM, (c * RC_PROBE_DIM + slot.z) * 4 + row);
 }
 
 // Cosine-convolved SH irradiance divided by PI (the convention the shading expects):
@@ -122,12 +120,13 @@ inline float3 rc_irradiance(float3 c0, float3 c1, float3 c2, float3 c3, float3 N
 	return max(0, A0 * c0 + A1 * (N.y * c1 + N.z * c2 + N.x * c3));
 }
 
-// Irradiance at P from the cascade 0 SH texture: trilinear, weighted by each probe's visibility of P (depth moments)
-// and by whether the probe is in front of the surface. valid = false when no probe owns the surrounding cells.
-inline float3 rc_sample_irradiance(Texture2D<half4> sh, Texture2D<float4> depth_atlas, float3 P, float3 N, out bool valid)
+// Irradiance of cascade c at P: trilinear over its 8 surrounding probes, weighted by each probe's visibility of P (depth
+// moments) and by whether the probe is in front of the surface. Returns false when no probe owns the surrounding cells.
+inline bool rc_sample_cascade(Texture2D<half4> sh, Texture2D<float4> depth_atlas, uint c, float3 P, float3 N, out float3 irradiance)
 {
-	const int3 base = rc_base(0);
-	const float spacing = rc_spacing(0);
+	irradiance = 0;
+	const int3 base = rc_base(c);
+	const float spacing = rc_spacing(c);
 	const float3 Pb = P + N * RC_VISIBILITY_NORMAL_BIAS * spacing; // biased point for the visibility test
 	const float3 g = P / spacing - 0.5;
 	const int3 k0 = (int3)floor(g);
@@ -144,7 +143,7 @@ inline float3 rc_sample_irradiance(Texture2D<half4> sh, Texture2D<float4> depth_
 		if (any(cell < base) || any(cell >= base + (int)RC_PROBE_DIM))
 			continue;
 		const uint3 slot = rc_cell_to_slot(cell);
-		if (abs((float)sh.Load(int3(rc_sh_pixel(slot, 0), 0)).w - rc_tag(cell)) > 0.5)
+		if (abs((float)sh.Load(int3(rc_sh_pixel(c, slot, 0), 0)).w - rc_tag(cell)) > 0.5)
 			continue; // probe was traced for another cell
 
 		const float3 probePos = ((float3)cell + 0.5) * spacing;
@@ -154,25 +153,48 @@ inline float3 rc_sample_irradiance(Texture2D<half4> sh, Texture2D<float4> depth_
 
 		// Smooth backface weight (probes behind the surface contribute little), then visibility:
 		float weight = sqr((dot(-dir, N) + 1) * 0.5) + 0.2;
-		weight *= rc_visibility(depth_atlas, slot, dir, r / spacing);
+		weight *= rc_visibility(depth_atlas, c, slot, dir, r / spacing);
 		weight = max(weight, 1e-4); // keep the trilinear blend defined where every probe is hidden
 
 		const float3 tw = lerp(1 - f, f, (float3)o);
 		const float w = weight * tw.x * tw.y * tw.z;
-		for (uint r = 0; r < 4; ++r)
+		for (uint row = 0; row < 4; ++row)
 		{
-			const float3 v = sh.Load(int3(rc_sh_pixel(slot, r), 0)).rgb;
-			coef[r] += w * v;
+			coef[row] += w * (float3)sh.Load(int3(rc_sh_pixel(c, slot, row), 0)).rgb;
 		}
 		wsum += w;
 		coverage += tw.x * tw.y * tw.z;
 	}
 
-	valid = coverage > 1e-3 && wsum > 0;
-	if (!valid)
-		return 0;
+	if (coverage < 1e-3 || wsum <= 0)
+		return false;
 	const float rcp_w = rcp(wsum);
-	return rc_irradiance(coef[0] * rcp_w, coef[1] * rcp_w, coef[2] * rcp_w, coef[3] * rcp_w, N);
+	irradiance = rc_irradiance(coef[0] * rcp_w, coef[1] * rcp_w, coef[2] * rcp_w, coef[3] * rcp_w, N);
+	return true;
+}
+
+// Irradiance at P from all cascades: the finest cascade that contains P, faded into the next coarser one over its outer
+// RC_CASCADE_BLEND_CELLS cells. valid = false outside the top cascade.
+inline float3 rc_sample_irradiance(Texture2D<half4> sh, Texture2D<float4> depth_atlas, float3 P, float3 N, out bool valid)
+{
+	float3 result = 0;
+	float remaining = 1;
+	for (uint c = 0; c < RC_CASCADE_COUNT && remaining > 0.001; ++c)
+	{
+		// Distance in cells from P to the edge of the region where all 8 trilinear probes are inside the grid:
+		const float3 g = P / rc_spacing(c) - 0.5 - (float3)rc_base(c);
+		const float3 edge = min(g, (float)(RC_PROBE_DIM - 1) - g);
+		const float w = saturate(min(edge.x, min(edge.y, edge.z)) / RC_CASCADE_BLEND_CELLS);
+		if (w <= 0)
+			continue;
+		float3 irradiance;
+		if (!rc_sample_cascade(sh, depth_atlas, c, P, N, irradiance))
+			continue; // no history yet for these probes: the coarser cascade covers it
+		result += remaining * w * irradiance;
+		remaining *= 1 - w;
+	}
+	valid = remaining < 0.999;
+	return valid ? result / (1 - remaining) : 0;
 }
 
 #endif // WI_RADIANCECASCADE_HF

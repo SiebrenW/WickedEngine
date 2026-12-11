@@ -20,12 +20,22 @@ static const float RC_TEMPORAL_BLEND = 0.5;  // weight of this frame's result, t
 static const float RC_RADIANCE_MAX = 64.0;   // clamp against fireflies before storing
 static const float RC_TOP_RANGE = 1000.0;    // ray length of the last cascade; misses there take the sky
 
-// Probe visibility (cascade 0 only): per direction hit distance moments (mean, mean^2) in units of the cascade 0 spacing,
+// Shading: every cascade also keeps the full radiance of its probes (its interval plus a short trace that covers the
+// distance before the interval), projected to SH bands 0-1. A shading point takes the finest cascade that contains it and
+// fades to the next coarser one over the last RC_CASCADE_BLEND_CELLS cells, so GI is continuous out to the top cascade.
+// SH texture: width = PROBE_DIM^2 (x + y * DIM), height = CASCADES * PROBE_DIM * 4 ((c * DIM + z) * 4 + coefficient row).
+// Row 0 of each probe also stores the probe's cell tag in alpha.
+static const uint RC_SH_WIDTH = RC_PROBE_DIM * RC_PROBE_DIM;
+static const uint RC_SH_HEIGHT = RC_CASCADE_COUNT * RC_PROBE_DIM * 4;
+static const float RC_CASCADE_BLEND_CELLS = 2.0;
+
+// Probe visibility: per direction hit distance moments (mean, mean^2) of the full ray, in units of the cascade's spacing,
 // stored in an atlas of DIR_DIM^2 octahedral tiles with a 1 texel border so hardware bilinear filtering works.
-// Atlas tile (x + y * DIM, z) belongs to probe slot (x, y, z), like the SH texture.
+// Atlas tile (x + y * DIM, c * DIM + z) belongs to probe slot (x, y, z) of cascade c, like the SH texture.
 static const uint RC_DEPTH_TILE = RC_DIR_DIM + 2;
 static const uint RC_DEPTH_ATLAS_WIDTH = RC_PROBE_DIM * RC_PROBE_DIM * RC_DEPTH_TILE;
-static const uint RC_DEPTH_ATLAS_HEIGHT = RC_PROBE_DIM * RC_DEPTH_TILE;
-static const float RC_VISIBILITY_NORMAL_BIAS = 0.25; // shading point offset along the normal, in cascade 0 spacings
+static const uint RC_DEPTH_ATLAS_HEIGHT = RC_CASCADE_COUNT * RC_PROBE_DIM * RC_DEPTH_TILE;
+static const float RC_DEPTH_MAX = 4.0;               // hit distances are clamped to this many cell spacings
+static const float RC_VISIBILITY_NORMAL_BIAS = 0.25; // shading point offset along the normal, in cell spacings
 
 #endif // WI_SHADERINTEROP_RADIANCECASCADE_H

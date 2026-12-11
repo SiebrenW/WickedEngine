@@ -213,7 +213,6 @@ wi::vector<ShaderEntry> shaders = {
 	{"ddgi_updateCS_depth", wi::graphics::ShaderStage::CS },
 	{"radiancecascade_traceCS", wi::graphics::ShaderStage::CS },
 	{"radiancecascade_traceCS_rtapi", wi::graphics::ShaderStage::CS, wi::graphics::ShaderModel::SM_6_5 },
-	{"radiancecascade_shCS", wi::graphics::ShaderStage::CS },
 	{"terrainVirtualTextureUpdateCS", wi::graphics::ShaderStage::CS },
 	{"terrainVirtualTextureUpdateCS_normalmap", wi::graphics::ShaderStage::CS },
 	{"terrainVirtualTextureUpdateCS_surfacemap", wi::graphics::ShaderStage::CS },

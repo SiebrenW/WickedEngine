@@ -9,13 +9,18 @@
 // Each texel traces its cascade's ray segment (cone build: through the VXGI voxel radiance, RTAPI build: scene BVH with
 // inline ray queries). A segment miss continues into the next coarser cascade of the PREVIOUS frame, the top cascade
 // continues into the sky. The result is blended 50/50 with this texel's previous-frame value.
+// One group is one probe: it also builds the probe's shading data from the full radiance (cascades above 0 trace the
+// distance before their interval too), the SH projection and the visibility moments, each blended 50/50 with last frame.
 
-RWStructuredBuffer<float4> radiance_out : register(u0);   // this frame, rgb + cell tag
-RWStructuredBuffer<float2> depth_out : register(u1);      // this frame, cascade 0 hit distance moments
-StructuredBuffer<float4> radiance_prev : register(t0);    // last frame, all cascades
-Texture2D<half4> sh_prev : register(t1);                  // last frame's cascade 0 SH (RTAPI hit lighting)
-StructuredBuffer<float2> depth_prev : register(t2);       // last frame, cascade 0 hit distance moments
-Texture2D<float4> depth_atlas_prev : register(t3);        // last frame's visibility atlas (RTAPI hit lighting)
+RWStructuredBuffer<float4> radiance_out : register(u0);   // this frame, interval radiance rgb + cell tag
+RWTexture2D<half4> sh_out : register(u1);                 // this frame, SH of the full radiance, all cascades
+RWTexture2D<float2> depth_atlas_out : register(u2);       // this frame, visibility moments, all cascades
+StructuredBuffer<float4> radiance_prev : register(t0);    // last frame, interval radiance
+Texture2D<half4> sh_prev : register(t1);                  // last frame's SH (temporal blend, RTAPI hit lighting)
+Texture2D<float4> depth_atlas_prev : register(t2);        // last frame's visibility (temporal blend, RTAPI hit lighting)
+
+groupshared float3 gs_sh[RC_DIR_COUNT][4];
+groupshared float2 gs_depth[RC_DIR_COUNT];
 
 static const float RC_CONE_HALF_ANGLE = 0.25; // ~ the solid angle of one octahedral texel
 
@@ -156,12 +161,17 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng, out float h
 	surface.V = -D;
 	surface.update();
 
-	// Direct light: one light sampled uniformly, scaled by the light count:
-	float3 direct = 0;
-	const uint light_count = lights().item_count();
-	if (light_count > 0)
+	// Direct light: every light's unshadowed contribution is evaluated, one of them is picked in proportion to it and only
+	// that one gets a shadow ray (weighted reservoir sampling). Unbiased, and far less noisy than a uniform pick, which
+	// made texels near a strong local light flicker between dark and N times too bright.
+	float3 unshadowed_sum = 0;
+	float weight_sum = 0;
+	float3 picked_color = 0;
+	float3 picked_L = 0;
+	float picked_dist = 0;
+	float picked_weight = 0;
+	for (uint light_index = lights().first_item(); light_index < lights().end_item(); ++light_index)
 	{
-		const uint light_index = lights().first_item() + rng.next_uint(light_count);
 		ShaderEntity light = load_entity(light_index);
 
 		float3 L = 0;
@@ -195,30 +205,46 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng, out float h
 			break; // area lights are not sampled here
 		}
 
-		const float NdotL = saturate(dot(L, surface.facenormal));
-		if (NdotL > 0 && any(lightColor > 0))
+		const float3 contribution = lightColor * saturate(dot(L, surface.facenormal));
+		const float w = dot(contribution, float3(0.2126, 0.7152, 0.0722));
+		if (w <= 0)
+			continue;
+		unshadowed_sum += contribution;
+		weight_sum += w;
+		if (rng.next_float() * weight_sum < w)
 		{
-			RayDesc shadowRay;
-			shadowRay.Origin = surface.P;
-			shadowRay.Direction = L;
-			shadowRay.TMin = 0.01;
-			shadowRay.TMax = min(dist, 10000);
-			wiRayQuery s;
-			s.TraceRayInline(
-				scene_acceleration_structure,
-				RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
-				RAY_FLAG_FORCE_OPAQUE |
-				RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-				0xFF,
-				shadowRay
-			);
-			while (s.Proceed());
-			const float shadow = s.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0 : 1;
-			direct = shadow * lightColor * NdotL * light_count / PI;
+			picked_color = contribution;
+			picked_L = L;
+			picked_dist = dist;
+			picked_weight = w;
 		}
 	}
 
-	// Infinite bounces: last frame's cascade 0 irradiance at the hit (already divided by PI):
+	float3 direct = 0;
+	if (picked_weight > 0)
+	{
+		RayDesc shadowRay;
+		shadowRay.Origin = surface.P + surface.facenormal * 0.01;
+		shadowRay.Direction = picked_L;
+		shadowRay.TMin = 0.001;
+		shadowRay.TMax = min(picked_dist, 10000);
+		wiRayQuery s;
+		s.TraceRayInline(
+			scene_acceleration_structure,
+			RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+			RAY_FLAG_FORCE_OPAQUE |
+			RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+			0xFF,
+			shadowRay
+		);
+		while (s.Proceed());
+		if (s.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+		{
+			direct = picked_color * (weight_sum / picked_weight) / PI;
+		}
+	}
+
+	// Infinite bounces: last frame's cascade irradiance at the hit (already divided by PI):
 	bool valid;
 	const float3 indirect = rc_sample_irradiance(sh_prev, depth_atlas_prev, surface.P, surface.facenormal, valid);
 
@@ -229,32 +255,31 @@ float4 TraceSegment(float3 P, float3 D, float2 range, inout RNG rng, out float h
 #endif // RTAPI
 
 [numthreads(RC_DIR_COUNT, 1, 1)]
-void main(uint3 DTid : SV_DispatchThreadID)
+void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint GI : SV_GroupIndex)
 {
+	// The dispatch covers RC_TEXEL_COUNT exactly and one group is one probe, so every thread reaches the barriers.
 	const uint index = DTid.x;
-	if (index >= RC_TEXEL_COUNT)
-		return;
+	const uint c = Gid.x / RC_PROBE_COUNT;
+	const uint slot_flat = Gid.x % RC_PROBE_COUNT;
+	const uint dir = GI;
 
-	const uint c = index / RC_TEXELS_PER_CASCADE;
-	const uint r = index % RC_TEXELS_PER_CASCADE;
-	const uint slot_flat = r / RC_DIR_COUNT;
-	const uint dir = r % RC_DIR_COUNT;
-
-	const int3 cell = rc_slot_to_cell(rc_slot_unflatten(slot_flat), rc_base(c));
-	const float3 P = ((float3)cell + 0.5) * rc_spacing(c);
+	const uint3 slot = rc_slot_unflatten(slot_flat);
+	const int3 cell = rc_slot_to_cell(slot, rc_base(c));
+	const float spacing = rc_spacing(c);
+	const float3 P = ((float3)cell + 0.5) * spacing;
 	const float tag = rc_tag(cell);
 	const float3 D = rc_texel_direction(dir);
+	const float2 range = rc_range(c);
 
 	RNG rng;
-	rng.init(DTid.xx, GetFrame().frame_count);
+	rng.init(uint2(index, c), GetFrame().frame_count);
 
-	float3 L = 0;
+	// Interval radiance, merged with the next coarser cascade (or the sky):
 	float hit_dist;
-	const float4 traced = TraceSegment(P, D, rc_range(c), rng, hit_dist);
-	L += traced.rgb;
+	const float4 traced = TraceSegment(P, D, range, rng, hit_dist);
+	float3 L = traced.rgb;
 	if (traced.a < 1)
 	{
-		// Beyond this segment: the next coarser cascade of the previous frame, or the sky at the top:
 		float3 beyond;
 		if (c + 1 < RC_CASCADE_COUNT)
 		{
@@ -268,24 +293,96 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	}
 	L = min(max(L, 0), RC_RADIANCE_MAX);
 
+	// Full radiance for shading: above cascade 0 the interval starts away from the probe, trace the distance before it too:
+	float3 F = L;
+	if (c > 0)
+	{
+		float near_hit;
+		const float4 near = TraceSegment(P, D, float2(0, range.x), rng, near_hit);
+		F = min(max(near.rgb + (1 - near.a) * L, 0), RC_RADIANCE_MAX);
+		if (near_hit < range.x)
+		{
+			hit_dist = near_hit;
+		}
+	}
+
 	const float4 prev = radiance_prev[index];
-	const bool history = abs(prev.w - tag) < 0.5;
-	if (history)
+	if (abs(prev.w - tag) < 0.5)
 	{
 		L = lerp(prev.rgb, L, RC_TEMPORAL_BLEND);
 	}
-
 	radiance_out[index] = float4(L, tag);
 
-	if (c == 0)
+	// Shading data of this probe, with history only if last frame's probe in this slot was the same cell:
+	const bool history = abs((float)sh_prev[rc_sh_pixel(c, slot, 0)].w - tag) < 0.5;
+
+	const float4 basis = rc_sh_basis(D) * RC_SH_TEXEL_WEIGHT;
+	gs_sh[GI][0] = F * basis.x;
+	gs_sh[GI][1] = F * basis.y;
+	gs_sh[GI][2] = F * basis.z;
+	gs_sh[GI][3] = F * basis.w;
+
+	const uint2 tile = rc_depth_tile_origin(c, slot);
+	const uint2 texel = tile + 1 + uint2(dir % RC_DIR_DIM, dir / RC_DIR_DIM);
+	const float d = min(hit_dist / spacing, RC_DEPTH_MAX);
+	float2 moments = float2(d, d * d);
+	if (history)
 	{
-		// Visibility: hit distance moments in units of the probe spacing (the index is within cascade 0 here):
-		const float d = min(hit_dist, rc_range(0).y) / rc_spacing(0);
-		float2 moments = float2(d, d * d);
+		moments = lerp(depth_atlas_prev[texel].xy, moments, RC_TEMPORAL_BLEND);
+	}
+	gs_depth[GI] = moments;
+	GroupMemoryBarrierWithGroupSync();
+
+	if (GI < 4)
+	{
+		float3 sum = 0;
+		for (uint i = 0; i < RC_DIR_COUNT; ++i)
+		{
+			sum += gs_sh[i][GI];
+		}
+		const uint2 pixel = rc_sh_pixel(c, slot, GI);
 		if (history)
 		{
-			moments = lerp(depth_prev[index], moments, RC_TEMPORAL_BLEND);
+			sum = lerp((float3)sh_prev[pixel].rgb, sum, RC_TEMPORAL_BLEND);
 		}
-		depth_out[index] = moments;
+		sh_out[pixel] = half4(sum, GI == 0 ? tag : 0);
+	}
+
+	depth_atlas_out[texel] = moments;
+
+	// Visibility atlas border: mirror across each octahedral edge, corners take the opposite corner.
+	const uint N = RC_DIR_DIM;
+	if (GI < 4 * N + 4)
+	{
+		uint2 dst;
+		uint2 src;
+		const uint k = GI % N;
+		if (GI < N)
+		{
+			dst = uint2(1 + k, 0);
+			src = uint2(N - 1 - k, 0);
+		}
+		else if (GI < 2 * N)
+		{
+			dst = uint2(1 + k, N + 1);
+			src = uint2(N - 1 - k, N - 1);
+		}
+		else if (GI < 3 * N)
+		{
+			dst = uint2(0, 1 + k);
+			src = uint2(0, N - 1 - k);
+		}
+		else if (GI < 4 * N)
+		{
+			dst = uint2(N + 1, 1 + k);
+			src = uint2(N - 1, N - 1 - k);
+		}
+		else
+		{
+			const uint corner = GI - 4 * N;
+			dst = uint2(corner & 1 ? N + 1 : 0, corner & 2 ? N + 1 : 0);
+			src = uint2(corner & 1 ? 0 : N - 1, corner & 2 ? 0 : N - 1);
+		}
+		depth_atlas_out[tile + dst] = gs_depth[src.y * N + src.x];
 	}
 }
