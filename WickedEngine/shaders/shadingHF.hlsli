@@ -6,6 +6,7 @@
 #include "brdf.hlsli"
 #include "ShaderInterop_SurfelGI.h"
 #include "ShaderInterop_DDGI.h"
+#include "radiancecascadeHF.hlsli"
 #include "capsuleShadowHF.hlsli"
 
 inline void LightMapping(in int lightmap, in float2 ATLAS, inout Lighting lighting, inout Surface surface)
@@ -126,6 +127,18 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	{
 		lighting.indirect.diffuse = bindless_textures_half4[descriptor_index(camera.texture_rtdiffuse_index)][surface.pixel].rgb;
 		surface.SetGIApplied(true);
+	}
+
+	[branch]
+	if (!surface.IsGIApplied() && camera.texture_rc_sh_index >= 0)
+	{
+		bool valid;
+		const half3 irradiance = (half3)rc_sample_irradiance(bindless_textures_half4[descriptor_index(camera.texture_rc_sh_index)], surface.P, surface.N, valid);
+		if (valid)
+		{
+			lighting.indirect.diffuse = irradiance;
+			surface.SetGIApplied(true);
+		}
 	}
 
 	[branch]

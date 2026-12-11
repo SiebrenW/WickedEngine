@@ -541,6 +541,28 @@ namespace wi::renderer
 		wi::graphics::CommandList cmd
 	);
 
+	// Radiance cascades: camera-centered world-space probe cascades, no baking, one frame of temporal reuse
+	enum class RadianceCascadeMode
+	{
+		Off,
+		Cone, // cone traced through the VXGI voxel radiance, no ray tracing hardware (needs VXGI enabled)
+		RT,   // inline ray traced against the scene, falls back to Cone without ray tracing support
+	};
+	struct RadianceCascadeResources
+	{
+		wi::graphics::GPUBuffer radiance[2]; // per-texel radiance of all cascades, ping-ponged by frame parity
+		wi::graphics::Texture sh;            // cascade 0 probes projected to SH, sampled by the shading
+		mutable uint32_t frame = 0;
+
+		bool IsValid() const { return sh.IsValid(); }
+	};
+	void CreateRadianceCascadeResources(RadianceCascadeResources& res);
+	void RadianceCascade(
+		const RadianceCascadeResources& res,
+		const wi::scene::Scene& scene,
+		wi::graphics::CommandList cmd
+	);
+
 	// VXGI: Voxel-based Global Illumination (voxel cone tracing-based)
 	struct VXGIResources
 	{
@@ -1295,6 +1317,12 @@ namespace wi::renderer
 	uint32_t GetDDGIRayCount();
 	void SetDDGIBlendSpeed(float value);
 	float GetDDGIBlendSpeed();
+	void SetRadianceCascadeMode(RadianceCascadeMode value);
+	RadianceCascadeMode GetRadianceCascadeMode();
+	// The mode that actually runs: RT without ray tracing support becomes Cone, Cone without VXGI becomes Off
+	RadianceCascadeMode GetRadianceCascadeModeActive();
+	void SetRadianceCascadeSpacing(float value); // world-space probe spacing of cascade 0
+	float GetRadianceCascadeSpacing();
 	void SetGIBoost(float value);
 	float GetGIBoost();
 	void SetMeshShaderAllowed(bool value);

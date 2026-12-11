@@ -1493,6 +1493,10 @@ struct alignas(16) ShaderCamera
 	int texture_vxgi_diffuse_index;
 	int texture_vxgi_specular_index;
 
+	int texture_rc_sh_index; // radiance cascade cascade-0 SH texture, -1 when off
+	float rc_spacing;        // radiance cascade base probe spacing
+	float2 padding_rc;
+
 	float2 focal;
 	int texture_reprojected_depth_index;
 	uint options;
@@ -1564,6 +1568,9 @@ struct alignas(16) ShaderCamera
 		texture_depth_index_prev = -1;
 		texture_vxgi_diffuse_index = -1;
 		texture_vxgi_specular_index = -1;
+		texture_rc_sh_index = -1;
+		rc_spacing = 1;
+		padding_rc = {};
 		texture_reprojected_depth_index = -1;
 
 		options = 0;

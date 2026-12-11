@@ -294,6 +294,29 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 		});
 	AddWidget(&ddgiSmoothBackfaceSlider);
 
+	radianceCascadeComboBox.Create("Radiance Cascades: ");
+	radianceCascadeComboBox.SetTooltip("World-space radiance cascade GI, real time without baking.\nCone: voxel cone tracing, no ray tracing hardware needed, requires VXGI to be enabled.\nRT: hardware ray tracing (falls back to Cone if unsupported).");
+	radianceCascadeComboBox.SetSize(XMFLOAT2(wid, itemheight));
+	radianceCascadeComboBox.SetPos(XMFLOAT2(x, y += step));
+	radianceCascadeComboBox.AddItem("Off", (uint64_t)wi::renderer::RadianceCascadeMode::Off);
+	radianceCascadeComboBox.AddItem("Cone", (uint64_t)wi::renderer::RadianceCascadeMode::Cone);
+	radianceCascadeComboBox.AddItem("RT", (uint64_t)wi::renderer::RadianceCascadeMode::RT);
+	radianceCascadeComboBox.SetSelectedByUserdataWithoutCallback((uint64_t)wi::renderer::GetRadianceCascadeMode());
+	radianceCascadeComboBox.OnSelect([](wi::gui::EventArgs args) {
+		wi::renderer::SetRadianceCascadeMode((wi::renderer::RadianceCascadeMode)args.userdata);
+	});
+	AddWidget(&radianceCascadeComboBox);
+
+	radianceCascadeSpacingSlider.Create(0.25f, 8, 1, 31, "RC Probe Spacing: ");
+	radianceCascadeSpacingSlider.SetTooltip("World-space distance between the finest cascade's probes. Each coarser cascade doubles it.");
+	radianceCascadeSpacingSlider.SetSize(XMFLOAT2(wid, itemheight));
+	radianceCascadeSpacingSlider.SetPos(XMFLOAT2(x, y += step));
+	radianceCascadeSpacingSlider.SetValue(wi::renderer::GetRadianceCascadeSpacing());
+	radianceCascadeSpacingSlider.OnSlide([](wi::gui::EventArgs args) {
+		wi::renderer::SetRadianceCascadeSpacing(args.fValue);
+	});
+	AddWidget(&radianceCascadeSpacingSlider);
+
 	ddgiX.Create("");
 	ddgiX.SetTooltip("Probe count in X dimension.");
 	ddgiX.SetDescription("DDGI Probes: ");
@@ -2032,6 +2055,8 @@ void GraphicsWindow::ResizeLayout()
 		ddgiRayCountSlider.SetVisible(false);
 		ddgiBlendSpeedSlider.SetVisible(false);
 		ddgiSmoothBackfaceSlider.SetVisible(false);
+		radianceCascadeComboBox.SetVisible(false);
+		radianceCascadeSpacingSlider.SetVisible(false);
 		vxgiDebugCombo.SetVisible(false);
 		vxgiCheckBox.SetVisible(false);
 		vxgiReflectionsCheckBox.SetVisible(false);
@@ -2057,6 +2082,8 @@ void GraphicsWindow::ResizeLayout()
 		ddgiBlendSpeedSlider.SetVisible(true);
 		ddgiSmoothBackfaceSlider.SetVisible(true);
 		ddgiSmoothBackfaceSlider.SetValue(editor->GetCurrentScene().ddgi.smooth_backface);
+		radianceCascadeComboBox.SetVisible(true);
+		radianceCascadeSpacingSlider.SetVisible(true);
 		vxgiDebugCombo.SetVisible(true);
 		vxgiCheckBox.SetVisible(true);
 		vxgiReflectionsCheckBox.SetVisible(true);
@@ -2088,6 +2115,11 @@ void GraphicsWindow::ResizeLayout()
 		layout.add(vxgiVoxelSizeSlider);
 		layout.add(vxgiRayStepSizeSlider);
 		layout.add(vxgiMaxDistanceSlider);
+
+		layout.jump();
+
+		layout.add(radianceCascadeComboBox);
+		layout.add(radianceCascadeSpacingSlider);
 	}
 
 	layout.jump();

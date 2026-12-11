@@ -35,6 +35,8 @@ public:
 	wi::gui::Slider ddgiRayCountSlider;
 	wi::gui::Slider ddgiBlendSpeedSlider;
 	wi::gui::Slider ddgiSmoothBackfaceSlider;
+	wi::gui::ComboBox radianceCascadeComboBox;
+	wi::gui::Slider radianceCascadeSpacingSlider;
 	wi::gui::CheckBox vxgiCheckBox;
 	wi::gui::ComboBox vxgiDebugCombo;
 	wi::gui::CheckBox vxgiReflectionsCheckBox;

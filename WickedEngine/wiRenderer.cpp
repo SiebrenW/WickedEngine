@@ -28,6 +28,7 @@
 #include "shaders/ShaderInterop_Raytracing.h"
 #include "shaders/ShaderInterop_BVH.h"
 #include "shaders/ShaderInterop_DDGI.h"
+#include "shaders/ShaderInterop_RadianceCascade.h"
 #include "shaders/ShaderInterop_VXGI.h"
 #include "shaders/ShaderInterop_FSR2.h"
 #include "shaders/uvsphere.hlsli"
@@ -142,6 +143,8 @@ bool DDGI_ENABLED = false;
 bool DDGI_DEBUG_ENABLED = false;
 uint32_t DDGI_RAYCOUNT = 256u;
 float DDGI_BLEND_SPEED = 0.1f;
+RadianceCascadeMode RADIANCECASCADE_MODE = RadianceCascadeMode::Off;
+float RADIANCECASCADE_SPACING = 1.0f;
 float GI_BOOST = 1.0f;
 bool MESH_SHADER_ALLOWED = false;
 bool MESHLET_OCCLUSION_CULLING = false;
@@ -1217,6 +1220,12 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_DDGI_INDIRECTPREPARE], "ddgi_indirectprepareCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_DDGI_UPDATE], "ddgi_updateCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_DDGI_UPDATE_DEPTH], "ddgi_updateCS_depth.cso"); });
+	if (device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
+	{
+		wi::jobsystem::Execute(raytracing_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_RADIANCECASCADE_TRACE_RT], "radiancecascade_traceCS_rtapi.cso", ShaderModel::SM_6_5); });
+	}
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_RADIANCECASCADE_TRACE], "radiancecascade_traceCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_RADIANCECASCADE_SH], "radiancecascade_shCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_BASECOLORMAP], "terrainVirtualTextureUpdateCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_NORMALMAP], "terrainVirtualTextureUpdateCS_normalmap.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_SURFACEMAP], "terrainVirtualTextureUpdateCS_surfacemap.cso"); });
@@ -11512,6 +11521,8 @@ void BindCameraCB(
 	shadercam.texture_depth_index_prev = camera_previous.texture_depth_index;
 	shadercam.texture_vxgi_diffuse_index = camera.texture_vxgi_diffuse_index;
 	shadercam.texture_vxgi_specular_index = camera.texture_vxgi_specular_index;
+	shadercam.texture_rc_sh_index = camera.texture_rc_sh_index;
+	shadercam.rc_spacing = GetRadianceCascadeSpacing();
 	shadercam.texture_reprojected_depth_index = camera.texture_reprojected_depth_index;
 
 	device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
@@ -12777,6 +12788,85 @@ void DDGI(
 
 	wi::profiler::EndRange(prof_range);
 	device->EventEnd(cmd);
+}
+
+void CreateRadianceCascadeResources(RadianceCascadeResources& res)
+{
+	res = {};
+
+	GPUBufferDesc buf;
+	buf.stride = sizeof(XMFLOAT4);
+	buf.size = buf.stride * RC_TEXEL_COUNT;
+	buf.bind_flags = BindFlag::UNORDERED_ACCESS | BindFlag::SHADER_RESOURCE;
+	buf.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
+	device->CreateBufferZeroed(&buf, &res.radiance[0]);
+	device->SetName(&res.radiance[0], "radiancecascade.radiance[0]");
+	device->CreateBufferZeroed(&buf, &res.radiance[1]);
+	device->SetName(&res.radiance[1], "radiancecascade.radiance[1]");
+
+	TextureDesc tex;
+	tex.width = RC_PROBE_DIM * RC_PROBE_DIM;
+	tex.height = RC_PROBE_DIM * 4;
+	tex.format = Format::R16G16B16A16_FLOAT;
+	tex.bind_flags = BindFlag::UNORDERED_ACCESS | BindFlag::SHADER_RESOURCE;
+	tex.layout = ResourceState::SHADER_RESOURCE;
+	wi::vector<uint8_t> zerodata(ComputeTextureMemorySizeInBytes(tex));
+	SubresourceData initdata;
+	initdata.data_ptr = zerodata.data();
+	initdata.row_pitch = tex.width * GetFormatStride(tex.format);
+	device->CreateTexture(&tex, &initdata, &res.sh);
+	device->SetName(&res.sh, "radiancecascade.sh");
+}
+
+void RadianceCascade(
+	const RadianceCascadeResources& res,
+	const wi::scene::Scene& scene,
+	CommandList cmd
+)
+{
+	const RadianceCascadeMode mode = GetRadianceCascadeModeActive();
+	if (mode == RadianceCascadeMode::Off || !res.IsValid())
+		return;
+	if (mode == RadianceCascadeMode::RT && !scene.TLAS.IsValid())
+		return;
+	if (mode == RadianceCascadeMode::Cone && !scene.vxgi.radiance.IsValid())
+		return;
+
+	auto prof_range = wi::profiler::BeginRangeGPU("Radiance Cascades", cmd);
+	device->EventBegin("Radiance Cascades", cmd);
+
+	BindCommonResources(cmd);
+
+	// Ping-pong: this frame writes cur and reads last frame's prev (the coarser cascade merge and the temporal blend)
+	const GPUBuffer& cur = res.radiance[res.frame % 2];
+	const GPUBuffer& prev = res.radiance[(res.frame + 1) % 2];
+	res.frame++;
+
+	{
+		device->EventBegin("Trace", cmd);
+		device->Barrier(GPUBarrier::Buffer(&cur, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS), cmd);
+		device->BindComputeShader(&shaders[mode == RadianceCascadeMode::RT ? CSTYPE_RADIANCECASCADE_TRACE_RT : CSTYPE_RADIANCECASCADE_TRACE], cmd);
+		device->BindResource(&prev, 0, cmd);
+		device->BindResource(&res.sh, 1, cmd); // last frame's SH, for RT hit lighting
+		device->BindUAV(&cur, 0, cmd);
+		device->Dispatch(RC_TEXEL_COUNT / RC_DIR_COUNT, 1, 1, cmd);
+		device->Barrier(GPUBarrier::Buffer(&cur, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE), cmd);
+		device->EventEnd(cmd);
+	}
+
+	{
+		device->EventBegin("SH projection", cmd);
+		device->Barrier(GPUBarrier::Image(&res.sh, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::UNORDERED_ACCESS), cmd);
+		device->BindComputeShader(&shaders[CSTYPE_RADIANCECASCADE_SH], cmd);
+		device->BindResource(&cur, 0, cmd);
+		device->BindUAV(&res.sh, 0, cmd);
+		device->Dispatch(RC_PROBE_COUNT, 1, 1, cmd);
+		device->Barrier(GPUBarrier::Image(&res.sh, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE_COMPUTE), cmd);
+		device->EventEnd(cmd);
+	}
+
+	device->EventEnd(cmd);
+	wi::profiler::EndRange(prof_range);
 }
 
 void Postprocess_Blur_Gaussian(
@@ -19783,6 +19873,35 @@ void SetDDGIBlendSpeed(float value)
 float GetDDGIBlendSpeed()
 {
 	return DDGI_BLEND_SPEED;
+}
+void SetRadianceCascadeMode(RadianceCascadeMode value)
+{
+	RADIANCECASCADE_MODE = value;
+}
+RadianceCascadeMode GetRadianceCascadeMode()
+{
+	return RADIANCECASCADE_MODE;
+}
+RadianceCascadeMode GetRadianceCascadeModeActive()
+{
+	RadianceCascadeMode mode = RADIANCECASCADE_MODE;
+	if (mode == RadianceCascadeMode::RT && !device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
+	{
+		mode = RadianceCascadeMode::Cone;
+	}
+	if (mode == RadianceCascadeMode::Cone && !GetVXGIEnabled())
+	{
+		mode = RadianceCascadeMode::Off; // the cone tracer reads the VXGI voxel radiance
+	}
+	return mode;
+}
+void SetRadianceCascadeSpacing(float value)
+{
+	RADIANCECASCADE_SPACING = std::max(0.01f, value);
+}
+float GetRadianceCascadeSpacing()
+{
+	return RADIANCECASCADE_SPACING;
 }
 void SetGIBoost(float value)
 {

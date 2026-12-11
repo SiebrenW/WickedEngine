@@ -548,6 +548,18 @@ namespace wi
 			}
 		}
 
+		if (wi::renderer::GetRadianceCascadeModeActive() != wi::renderer::RadianceCascadeMode::Off)
+		{
+			if (!radianceCascadeResources.IsValid())
+			{
+				wi::renderer::CreateRadianceCascadeResources(radianceCascadeResources);
+			}
+		}
+		else
+		{
+			radianceCascadeResources = {};
+		}
+
 		if (wi::renderer::GetVXGIEnabled())
 		{
 			if (!vxgiResources.IsValid())
@@ -767,6 +779,7 @@ namespace wi
 			camera->texture_vxgi_specular_index = -1;
 		}
 		camera->texture_reprojected_depth_index = device->GetDescriptorIndex(&reprojectedDepth, SubresourceType::SRV);
+		camera->texture_rc_sh_index = device->GetDescriptorIndex(&radianceCascadeResources.sh, SubresourceType::SRV);
 
 		camera_reflection.canvas.init(*this);
 		camera_reflection.width = (float)depthBuffer_Reflection_render.desc.width;
@@ -794,6 +807,7 @@ namespace wi
 		camera_reflection.texture_surfelgi_index = -1;
 		camera_reflection.texture_vxgi_diffuse_index = -1;
 		camera_reflection.texture_vxgi_specular_index = -1;
+		camera_reflection.texture_rc_sh_index = -1;
 		camera_reflection.texture_reprojected_depth_index = -1;
 
 		video_cmd = {};
@@ -925,6 +939,15 @@ namespace wi
 			if (wi::renderer::GetDDGIEnabled() && getSceneUpdateEnabled())
 			{
 				wi::renderer::DDGI(
+					*scene,
+					cmd
+				);
+			}
+
+			if (radianceCascadeResources.IsValid())
+			{
+				wi::renderer::RadianceCascade(
+					radianceCascadeResources,
 					*scene,
 					cmd
 				);
@@ -1292,6 +1315,10 @@ namespace wi
 		if (wi::renderer::GetVXGIEnabled() && getSceneUpdateEnabled())
 		{
 			cmd = device->BeginCommandList();
+			if (radianceCascadeResources.IsValid())
+			{
+				device->WaitCommandList(cmd, cmd_prepareframe_async); // cone traced radiance cascades read last frame's voxels on async compute
+			}
 			wi::jobsystem::Execute(ctx, [cmd, this](wi::jobsystem::JobArgs args) {
 				wi::renderer::VXGI_Voxelize(visibility_main, cmd);
 			});
